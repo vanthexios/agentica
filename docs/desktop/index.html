@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>下载 Agentica 桌面版</title>
+  <meta name="description" content="按当前系统下载 Agentica 桌面版。安装包自带 Python，打开即用。">
+  <link rel="icon" href="https://raw.githubusercontent.com/shibing624/agentica/main/docs/assets/favicon.png">
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      color: #f3f6fb;
+      font: 16px/1.6 "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+      background:
+        radial-gradient(900px 480px at 50% -10%, rgba(88, 140, 255, 0.28), transparent 60%),
+        radial-gradient(700px 420px at 80% 20%, rgba(70, 90, 160, 0.18), transparent 55%),
+        #070b14;
+    }
+    a { color: inherit; }
+    .top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 22px 24px 0;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 650; }
+    .brand img { width: 28px; height: 28px; border-radius: 7px; }
+    .top nav { display: flex; gap: 18px; font-size: 14px; }
+    .top nav a { color: #c5ceda; text-decoration: none; }
+    .top nav a:hover { color: #fff; }
+    .hero { max-width: 760px; margin: 0 auto; padding: 72px 24px 0; text-align: center; }
+    .kicker { margin: 0; color: #9eb0c8; font-size: 13px; letter-spacing: 0.08em; }
+    h1 { margin: 14px 0 0; font-size: clamp(40px, 6vw, 64px); line-height: 1.12; font-weight: 650; letter-spacing: -0.03em; }
+    .lede { margin: 18px auto 0; max-width: 36rem; color: #c5ceda; }
+    .hero-actions {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+      margin-top: 28px;
+    }
+    .dl { position: relative; display: inline-flex; order: 2; border-radius: 999px; background: #fff; color: #111; }
+    .hero-actions.non-mac .dl { order: 1; }
+    .hero-actions.non-mac .brew { order: 2; }
+    .go, .more {
+      border: 0;
+      background: transparent;
+      color: inherit;
+      font: 600 15px/1 "Segoe UI", "PingFang SC", sans-serif;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .go { padding: 14px 8px 14px 22px; }
+    .more { padding: 14px 18px 14px 6px; border-radius: 0 999px 999px 0; font-size: 12px; }
+    .dl:hover { background: #f2f4f8; }
+    .menu {
+      position: absolute;
+      z-index: 10;
+      top: calc(100% + 8px);
+      left: 50%;
+      transform: translateX(-50%);
+      width: max-content;
+      min-width: 240px;
+      padding: 6px;
+      text-align: left;
+      background: rgba(28, 34, 48, 0.96);
+      color: #f3f6fb;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 14px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
+    }
+    .menu a {
+      display: block;
+      padding: 10px 12px;
+      border-radius: 10px;
+      text-decoration: none;
+    }
+    .menu a:hover, .menu a.you { background: rgba(255, 255, 255, 0.08); }
+    .menu small { display: block; color: #9aa6b8; font-size: 12px; font-weight: 400; }
+    .ver { margin: 14px 0 0; color: #8b97a8; font-size: 13px; }
+    .brew {
+      order: 1;
+      width: min(560px, 100%);
+      padding: 14px 16px;
+      text-align: left;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 14px;
+    }
+    .brew.you { border-color: rgba(150, 190, 255, 0.7); }
+    .brew p { margin: 0; color: #c5ceda; font-size: 14px; }
+    .brew .cmdrow { margin-top: 8px; }
+    .shot {
+      display: block;
+      width: min(920px, calc(100% - 32px));
+      margin: 48px auto 0;
+      border-radius: 16px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45);
+    }
+    .unblock { max-width: 760px; margin: 0 auto; padding: 64px 24px 80px; }
+    .unblock h2 { margin: 0 0 8px; font-size: 22px; }
+    .unblock > p { margin: 0 0 16px; color: #c5ceda; }
+    .card {
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 14px;
+      padding: 14px 16px;
+      margin: 10px 0;
+    }
+    .card.you { border-color: rgba(150, 190, 255, 0.7); }
+    .card h3 { margin: 0 0 6px; font-size: 16px; }
+    .card p { margin: 0; color: #c5ceda; }
+    .cmdrow { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
+    .cmd {
+      flex: 1;
+      overflow-x: auto;
+      white-space: nowrap;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: rgba(0, 0, 0, 0.35);
+      font: 13px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    }
+    button.copy {
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: transparent;
+      color: #f3f6fb;
+      border-radius: 8px;
+      padding: 8px 10px;
+      cursor: pointer;
+      font: 600 13px/1 inherit;
+    }
+    footer { max-width: 760px; margin: 0 auto; padding: 0 24px 48px; color: #8b97a8; font-size: 13px; }
+    footer a { color: #d5deea; }
+  </style>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="https://shibing624.github.io/agentica/">
+      <img src="https://raw.githubusercontent.com/shibing624/agentica/main/docs/assets/logo.png" alt="">
+      Agentica
+    </a>
+    <nav>
+      <a href="https://shibing624.github.io/agentica/">文档</a>
+      <a href="https://github.com/shibing624/agentica">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <p class="kicker" id="ver">桌面版</p>
+      <h1>Agentica<br>现在，开箱即用</h1>
+      <p class="lede">写代码、查资料、处理手头的事，从桌面应用开始。安装包自带运行环境，打开就能用。</p>
+      <div class="hero-actions" id="hero-actions">
+        <div class="brew you" data-os="mac">
+          <p>macOS Homebrew 一键安装（推荐，自动清理隔离属性、免手动 <code>xattr</code>）：</p>
+          <div class="cmdrow">
+            <code class="cmd">brew install --cask shibing624/tap/agentica</code>
+            <button class="copy" type="button" data-copy="brew install --cask shibing624/tap/agentica">复制</button>
+          </div>
+        </div>
+        <div class="dl">
+          <a class="go" id="go" href="https://github.com/shibing624/agentica/releases/latest/download/agentica-desktop-darwin-arm64.dmg">下载 macOS 版</a>
+          <button class="more" id="more" type="button" aria-label="选择系统" aria-expanded="false" aria-controls="menu">▾</button>
+          <div class="menu" id="menu" hidden role="menu">
+            <a role="menuitem" id="link-mac-arm" data-key="mac-arm" href="https://github.com/shibing624/agentica/releases/latest/download/agentica-desktop-darwin-arm64.dmg">macOS（Apple 芯片）<small>macOS 11 或更高版本</small></a>
+            <a role="menuitem" id="link-mac-intel" data-key="mac-intel" href="https://github.com/shibing624/agentica/releases/latest/download/agentica-desktop-darwin-x64.dmg">macOS（Intel）<small>macOS 11 或更高版本</small></a>
+            <a role="menuitem" id="link-win" data-key="win" href="https://github.com/shibing624/agentica/releases/latest/download/agentica-desktop-win32-x64.exe">Windows（64 位）<small>Windows 10 或更高版本</small></a>
+            <a role="menuitem" id="link-appimage" data-key="appimage" href="https://github.com/shibing624/agentica/releases/latest/download/Agentica-x86_64.AppImage">Linux AppImage<small>x64</small></a>
+            <a role="menuitem" id="link-deb" data-key="deb" href="https://github.com/shibing624/agentica/releases/latest/download/agentica-desktop-linux-amd64.deb">Linux deb<small>x64</small></a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <img class="shot" src="https://raw.githubusercontent.com/shibing624/agentica/main/docs/assets/agentica-web.png" alt="Agentica 桌面应用界面">
+
+    <section class="unblock">
+      <h2>第一次打开被拦住</h2>
+      <p>安装包目前没有签名。系统拦一次，按你的系统做完下面这一步就可以了。</p>
+      <article class="card" id="card-mac" data-os="mac">
+        <h3>macOS 说「已损坏，无法打开」</h3>
+        <p>通过上方 Homebrew 安装会自动清除隔离属性。如果是手动下载 DMG，把 Agentica.app 拖进「应用程序」后在终端执行一次：</p>
+        <div class="cmdrow">
+          <code class="cmd">sudo xattr -rd com.apple.quarantine /Applications/Agentica.app</code>
+          <button class="copy" type="button" data-copy="sudo xattr -rd com.apple.quarantine /Applications/Agentica.app">复制</button>
+        </div>
+      </article>
+      <article class="card" id="card-win" data-os="win">
+        <h3>Windows 说「Windows 已保护你的电脑」</h3>
+        <p>点「更多信息」，再点「仍要运行」。</p>
+      </article>
+      <article class="card" id="card-linux" data-os="linux">
+        <h3>Linux 上双击 AppImage 没有反应</h3>
+        <p>先给它执行权限。deb 不用这一步。</p>
+        <div class="cmdrow">
+          <code class="cmd">chmod +x Agentica-x86_64.AppImage</code>
+          <button class="copy" type="button" data-copy="chmod +x Agentica-x86_64.AppImage">复制</button>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <footer>
+    <p>下载地址来自 <a id="release-link" href="https://github.com/shibing624/agentica/releases/latest">最新的 GitHub Release</a>。打不开这一页的脚本时，按钮仍指向该版本的安装包。</p>
+  </footer>
+
+<script>
+(function () {
+  var FILES = {
+    "mac-arm": "agentica-desktop-darwin-arm64.dmg",
+    "mac-intel": "agentica-desktop-darwin-x64.dmg",
+    win: "agentica-desktop-win32-x64.exe",
+    appimage: "Agentica-x86_64.AppImage",
+    deb: "agentica-desktop-linux-amd64.deb"
+  };
+  var LABELS = {
+    "mac-arm": "下载 macOS 版",
+    "mac-intel": "下载 macOS 版",
+    win: "下载 Windows 版",
+    appimage: "下载 Linux 版",
+    deb: "下载 Linux 版"
+  };
+  var urls = {};
+  Object.keys(FILES).forEach(function (key) {
+    urls[key] = "https://github.com/shibing624/agentica/releases/latest/download/" + FILES[key];
+  });
+
+  var go = document.getElementById("go");
+  var more = document.getElementById("more");
+  var menu = document.getElementById("menu");
+  var actions = document.getElementById("hero-actions");
+  var primary = "mac-arm";
+
+  function os() {
+    var p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+    var ua = navigator.userAgent || "";
+    if (/Mac/i.test(p) || /Mac OS X/.test(ua)) return "mac";
+    if (/Win/i.test(p) || /Windows/.test(ua)) return "win";
+    if (/Linux/i.test(p) || (/Linux/.test(ua) && !/Android/.test(ua))) return "linux";
+    return "";
+  }
+
+  function apply() {
+    var isMac = primary.indexOf("mac") === 0;
+    var name = isMac ? "mac" : (primary === "win" ? "win" : "linux");
+    go.href = urls[primary];
+    go.textContent = LABELS[primary];
+    actions.classList.toggle("non-mac", !isMac);
+    document.querySelectorAll(".menu a").forEach(function (el) {
+      var key = el.getAttribute("data-key");
+      el.href = urls[key];
+      el.classList.toggle("you", key === primary);
+    });
+    document.querySelectorAll("[data-os]").forEach(function (el) {
+      el.classList.toggle("you", el.getAttribute("data-os") === name);
+    });
+  }
+
+  function choose(key) {
+    if (!LABELS[key]) return;
+    primary = key;
+    apply();
+  }
+
+  var current = os();
+  if (current === "win") primary = "win";
+  else if (current === "linux") primary = "appimage";
+  else if (/aarch64|ARM64|Apple ?Silicon/i.test(navigator.userAgent || "")) primary = "mac-arm";
+  apply();
+
+  if (current === "mac" && navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+    navigator.userAgentData.getHighEntropyValues(["architecture"]).then(function (info) {
+      if (info.architecture === "arm") choose("mac-arm");
+      else if (info.architecture === "x86") choose("mac-intel");
+    }).catch(function () {});
+  }
+
+  more.addEventListener("click", function () {
+    var open = menu.hidden;
+    menu.hidden = !open;
+    more.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  document.addEventListener("click", function (event) {
+    if (!event.target.closest(".dl")) {
+      menu.hidden = true;
+      more.setAttribute("aria-expanded", "false");
+    }
+  });
+
+  document.querySelectorAll("button.copy").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var text = btn.getAttribute("data-copy");
+      navigator.clipboard.writeText(text).then(function () {
+        var old = btn.textContent;
+        btn.textContent = "已复制";
+        setTimeout(function () { btn.textContent = old; }, 1600);
+      }).catch(function () {});
+    });
+  });
+
+  fetch("https://api.github.com/repos/shibing624/agentica/releases/latest", {
+    headers: { Accept: "application/vnd.github+json" }
+  }).then(function (resp) {
+    if (!resp.ok) throw new Error(String(resp.status));
+    return resp.json();
+  }).then(function (data) {
+    var byName = {};
+    (data.assets || []).forEach(function (asset) { byName[asset.name] = asset; });
+    Object.keys(FILES).forEach(function (key) {
+      var asset = byName[FILES[key]];
+      if (asset && asset.browser_download_url) urls[key] = asset.browser_download_url;
+    });
+    apply();
+    var tag = data.tag_name || "";
+    document.getElementById("ver").textContent = tag ? ("最新版本 " + tag) : "桌面版";
+    if (data.html_url) document.getElementById("release-link").href = data.html_url;
+  }).catch(function () {
+    document.getElementById("ver").textContent = "桌面版";
+  });
+})();
+</script>
+</body>
+</html>

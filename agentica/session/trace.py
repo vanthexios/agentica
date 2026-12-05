@@ -1,0 +1,1595 @@
+# -*- coding: utf-8 -*-
+"""Read-time Trace analysis over a Session JSONL.
+
+The disk file is the only source of truth (history + resume + observation).
+This module never writes. Visualization structure is derived here so the SPA
+only draws. Old sessions with no ``type=event`` rows still list entries; they
+do not get a guessed timeline.
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from agentica.model.cost import CostTracker
+from agentica.session.rows import (
+    classify_user,
+    is_window_replay,
+    mark_window_replays,
+    row_payload,
+    strip_image_markers,
+    tool_error_of,
+)
+from agentica.model.usage import cache_hit_percent
+from agentica.utils import fast_json
+from agentica.utils.string import format_file_size
+from agentica.utils.tokens import count_text_tokens
+
+
+_CHAT_ENTRY_TYPES = frozenset({"user", "assistant", "tool", "tool_audit", "compact_boundary"})
+
+# One expandable body is a display payload, not an archive: the file keeps the
+# full row either way and the SPA holds every round of the session at once.
+DETAIL_CHAR_CAP = 40000
+SUMMARY_CHAR_CAP = 512
+
+
+def _parse_ts(value: Any) -> Optional[float]:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _ms_between(start: str, end: str) -> Optional[int]:
+    a = _parse_ts(start)
+    b = _parse_ts(end)
+    if a is None or b is None:
+        return None
+    return int(round((b - a) * 1000))
+
+
+def _empty_tokens() -> Dict[str, int]:
+    return {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0}
+
+
+def _token_view(tokens: Dict[str, int]) -> Dict[str, Any]:
+    """Fresh / cache buckets plus the CLI footer's prompt size and hit rate.
+
+    ``input`` is billed-fresh tokens; ``prompt`` is what the model actually
+    saw (fresh + cache read + cache write). The hit percent is the same
+    ``cache_hit_percent`` the status bar uses.
+    """
+    prompt = tokens["input"] + tokens["cacheRead"] + tokens["cacheWrite"]
+    return {
+        **tokens,
+        "prompt": prompt,
+        "cacheHitPercent": cache_hit_percent(prompt, tokens["cacheRead"]),
+    }
+
+
+def _clip(text: Any, cap: int) -> str:
+    """One-line preview, cut at ``cap`` with a visible marker."""
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    flat = " ".join(text.split())
+    if len(flat) <= cap:
+        return flat
+    return flat[:cap] + "…"
+
+
+def _detail(text: Any) -> str:
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    if len(text) <= DETAIL_CHAR_CAP:
+        return text
+    return text[:DETAIL_CHAR_CAP] + f"\n… [{len(text) - DETAIL_CHAR_CAP} more characters]"
+
+
+def _pretty_json(value: Any) -> str:
+    if isinstance(value, str):
+        try:
+            value = fast_json.loads(value)
+        except (ValueError, TypeError):
+            return value
+    try:
+        return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _ensure_task(task_stats: Dict[int, Dict[str, Any]], ti: int) -> Dict[str, Any]:
+    t = task_stats.get(ti)
+    if t is None:
+        t = {
+            "taskIndex": ti,
+            "messageFrom": -1,
+            "messageTo": -1,
+            "startTs": "",
+            "endTs": "",
+            "tokens": _empty_tokens(),
+            "llmMs": 0,
+        }
+        task_stats[ti] = t
+    return t
+
+
+def analyze_entries(entries: Iterable[Dict[str, Any]], *, lite: bool = False) -> Dict[str, Any]:
+    """Scan a session log once and return the Trace analysis payload.
+
+    Invariants (aligned with PenguinHarness ``analyze()``, agentica envelope):
+    - Model bars are serial: start = previous serial event; first = request_begin.
+    - User messages occupy no bar.
+    - Tools are their own lane (callTs → approvalTs → outputTs).
+    - Tasks are grouped by sequential scan, never by timestamp.
+    - A new user Prompt (not steering, not during compaction) starts a Task.
+    - A request that issued a tool_call continues the same Task on the next
+      request_begin. ``compact_boundary`` breaks continuation and is its own Task.
+    - TPS denominator is LLM duration minus approval wait.
+    - Context snapshot is the last non-compaction request's buckets, not a sum.
+    - elapsedMs is the sum of Task durations, not file first-to-last.
+
+    On top of the lanes it also returns the round view the page renders:
+    ``meta`` (model / tool table / system prompt size), ``rounds`` (per user
+    turn: phase breakdown, counts, tokens, cost, and the expandable entry list
+    with tool arguments, tool results, thinking and the system prompt resolved
+    from the conversation rows) and ``totals``.
+
+    Each round also carries ``calls``: the same turn as the page lists it —
+    one row per model request (its tokens and duration folded in, so the
+    ``request_begin`` / ``token_usage`` / ``request_end`` markers are not rows
+    of their own) and one per tool call (arguments and result paired by id).
+
+    ``lite`` drops every body: per-round ``entries``, each call's ``body`` and
+    the lane arrays. A long session's bodies are megabytes of thinking and
+    tool output, and the page shows one at a time; it fetches that one by
+    index (:func:`call_body`).
+    """
+    messages = mark_window_replays(list(entries))
+    requests: List[Dict[str, Any]] = []
+    open_request: Optional[Dict[str, Any]] = None
+    model_segments: List[Dict[str, Any]] = []
+    tool_spans: List[Dict[str, Any]] = []
+    open_spans: Dict[str, Dict[str, Any]] = {}
+    prev_serial_ts: Optional[str] = None
+    task_index = -1
+    continuation = False
+    saw_tool_call_this_request = False
+    task_stats: Dict[int, Dict[str, Any]] = {}
+    msg_task = [-1] * len(messages)
+    pending_from: Optional[int] = None
+    has_timeline = False
+    reconnect_count = 0
+    compaction_count = 0
+    prefix_reuse_steps = 0
+    prefix_reuse_hits = 0
+    cache_cliff_count = 0
+    prev_window_prompt = 0
+    usage_trend: List[Dict[str, Any]] = []
+    # Seconds to the first streamed token, one per answered request.
+    ttfts: List[float] = []
+    meta: Dict[str, Any] = {
+        "model": None,
+        "provider": None,
+        "contextWindow": None,
+        "cwd": None,
+        "gitBranch": None,
+        "version": None,
+        "tools": [],
+        "systemPromptTokens": 0,
+    }
+
+    for mi, entry in enumerate(messages):
+        ts = entry.get("timestamp") or ""
+        entry_type = entry.get("type", "")
+        event_name = entry.get("name") if entry_type == "event" else None
+
+        if meta["cwd"] is None and entry.get("cwd"):
+            meta["cwd"] = entry.get("cwd")
+        if meta["gitBranch"] is None and entry.get("git_branch"):
+            meta["gitBranch"] = entry.get("git_branch")
+        if meta["version"] is None and entry.get("version"):
+            meta["version"] = entry.get("version")
+        if event_name == "session_meta":
+            for src, dst in (("model", "model"), ("provider", "provider"), ("context_window", "contextWindow")):
+                if entry.get(src) is not None:
+                    meta[dst] = entry.get(src)
+        elif event_name == "tool_list_ready":
+            tools = entry.get("tools")
+            if isinstance(tools, list):
+                meta["tools"] = [str(x) for x in tools]
+        elif event_name == "system_prompt":
+            meta["systemPromptTokens"] = _system_prompt_tokens(entry, meta.get("model"))
+        elif entry_type == "assistant" and meta["model"] is None and entry.get("model"):
+            meta["model"] = entry.get("model")
+        if entry_type == "assistant":
+            ttft = (entry.get("metrics") or {}).get("time_to_first_token")
+            if isinstance(ttft, (int, float)) and ttft > 0:
+                ttfts.append(float(ttft))
+            if entry.get("finish_reason") in ("cancelled", "error", "interrupted"):
+                open_request = None
+                continuation = False
+        elif event_name in ("run_completed", "run_cancelled", "run_failed"):
+            open_request = None
+            continuation = False
+
+        user_view = classify_user(entry) if entry_type == "user" else None
+        if user_view is not None and user_view.steer:
+            continuation = True
+
+        if user_view is not None and user_view.opens_round:
+            if pending_from is None:
+                pending_from = mi
+            continuation = False
+        if pending_from is None:
+            msg_task[mi] = task_index
+
+        if entry_type == "compact_boundary":
+            compaction_count += 1
+            prev_window_prompt = 0
+            if continuation and task_index >= 0 and entry.get("trigger") != "manual":
+                # Cut between two requests of one turn (the last one issued a
+                # tool call): a step of that turn, not a round of its own.
+                msg_task[mi] = task_index
+                continue
+            continuation = False
+            task_index += 1
+            t = _ensure_task(task_stats, task_index)
+            t["compaction"] = True
+            if t["startTs"] == "" and ts:
+                t["startTs"] = ts
+            msg_task[mi] = task_index
+            pending_from = None
+            continue
+
+        if event_name == "request_begin":
+            has_timeline = True
+            prev_serial_ts = ts
+            if not continuation:
+                task_index += 1
+            saw_tool_call_this_request = False
+            open_request = {"beginTs": ts, "taskIndex": task_index, "index": mi}
+            requests.append(open_request)
+            t = _ensure_task(task_stats, task_index)
+            if t["startTs"] == "":
+                t["startTs"] = ts
+            if pending_from is not None:
+                for k in range(pending_from, mi):
+                    msg_task[k] = task_index
+                pending_from = None
+            msg_task[mi] = task_index
+            continue
+
+        if event_name == "approval_decision":
+            tool_call_id = entry.get("tool_call_id")
+            if isinstance(tool_call_id, str):
+                span = open_spans.get(tool_call_id)
+                if span is not None and "approvalTs" not in span:
+                    span["approvalTs"] = ts
+                    decision = entry.get("decision")
+                    if isinstance(decision, str):
+                        span["decision"] = decision
+                    recorded = entry.get("wait_s")
+                    if isinstance(recorded, (int, float)) and recorded > 0:
+                        wait = int(round(recorded * 1000))
+                    else:
+                        wait = _ms_between(span["callTs"], ts)
+                    if wait is not None and wait > 0 and open_request is not None:
+                        open_request["approvalWaitMs"] = (
+                            open_request.get("approvalWaitMs") or 0
+                        ) + wait
+            continue
+
+        if event_name == "request_end":
+            status = entry.get("status") if isinstance(entry.get("status"), str) else None
+            retryable = status in ("timeout", "malformed", "failed")
+            prev_serial_ts = None
+            continuation = saw_tool_call_this_request or retryable
+            if retryable:
+                reconnect_count += 1
+            if open_request is not None:
+                open_request["endTs"] = ts
+                dur = _ms_between(open_request["beginTs"], ts)
+                if dur is not None:
+                    open_request["durationMs"] = dur
+                    wait = open_request.get("approvalWaitMs") or 0
+                    open_request["activeMs"] = max(0, dur - wait)
+                if status is not None:
+                    open_request["status"] = status
+                if open_request.get("activeMs") is not None:
+                    _ensure_task(task_stats, open_request["taskIndex"])["llmMs"] += (
+                        open_request["activeMs"]
+                    )
+                open_request = None
+            continue
+
+        if event_name == "token_usage":
+            request = entry.get("request") if isinstance(entry.get("request"), dict) else {}
+            session = entry.get("session") if isinstance(entry.get("session"), dict) else {}
+            usage_trend.append({
+                "ts": ts,
+                "requestTotal": int(request.get("total") or 0),
+                "sessionTotal": int(session.get("total") or 0),
+            })
+            t = _ensure_task(task_stats, task_index)
+            cache_read = int(request.get("cache_read") or 0)
+            cache_write = int(request.get("cache_write") or 0)
+            output = int(request.get("output") or 0)
+            total = int(request.get("total") or 0)
+            # Sessions written before the emitter carried a disjoint `input`
+            # bucket: derive it, so a cost figure is not silently zero.
+            if request.get("input") is None:
+                fresh_input = max(total - output - cache_read - cache_write, 0)
+            else:
+                fresh_input = int(request.get("input") or 0)
+            curr_prompt = fresh_input + cache_read + cache_write
+            ratio_val = request.get("prefix_reuse_ratio")
+            if isinstance(ratio_val, (int, float)):
+                reuse_ratio: Optional[float] = float(ratio_val)
+                ref_prev = int(request.get("prev_prompt") or prev_window_prompt)
+            elif prev_window_prompt > 0 and curr_prompt > 0:
+                reuse_ratio = round(cache_read / prev_window_prompt, 4)
+                ref_prev = prev_window_prompt
+            else:
+                reuse_ratio = None
+                ref_prev = 0
+            is_cliff = bool(request.get("cache_cliff")) or (
+                reuse_ratio is not None and ref_prev >= 1024 and reuse_ratio < 0.9
+            )
+            if reuse_ratio is not None:
+                prefix_reuse_steps += 1
+                if reuse_ratio >= 0.9:
+                    prefix_reuse_hits += 1
+            if is_cliff:
+                cache_cliff_count += 1
+            if curr_prompt > 0:
+                prev_window_prompt = curr_prompt
+            if open_request is not None:
+                open_request["tokens"] = {
+                    "input": fresh_input, "cacheRead": cache_read,
+                    "cacheWrite": cache_write, "output": output,
+                }
+                if reuse_ratio is not None:
+                    open_request["prefixReuseRatio"] = reuse_ratio
+                if is_cliff:
+                    open_request["cacheCliff"] = True
+            t["tokens"]["input"] += fresh_input
+            t["tokens"]["cacheRead"] += cache_read
+            t["tokens"]["cacheWrite"] += cache_write
+            t["tokens"]["output"] += output
+            if not t.get("compaction"):
+                t["context"] = {
+                    "input": fresh_input,
+                    "cacheRead": cache_read,
+                    "cacheWrite": cache_write,
+                    "output": output,
+                }
+            continue
+
+        if event_name in ("thinking", "text", "tool_call") and prev_serial_ts:
+            kind = event_name
+            segment: Dict[str, Any] = {
+                "kind": kind,
+                "startTs": prev_serial_ts,
+                "endTs": ts,
+                "taskIndex": task_index,
+                "key": str(entry.get("uuid") or f"{kind}:{mi}"),
+            }
+            if kind == "tool_call":
+                tool_call_id = entry.get("tool_call_id")
+                if isinstance(tool_call_id, str):
+                    segment["toolCallId"] = tool_call_id
+                tool_name = entry.get("tool_name")
+                if isinstance(tool_name, str) and tool_name:
+                    segment["name"] = tool_name
+            model_segments.append(segment)
+            prev_serial_ts = ts
+            if kind == "tool_call":
+                tool_call_id = entry.get("tool_call_id")
+                stop_reason = entry.get("stop_reason")
+                if isinstance(tool_call_id, str):
+                    saw_tool_call_this_request = True
+                    if stop_reason in (None, "completed"):
+                        span = {
+                            "toolCallId": tool_call_id,
+                            "name": segment.get("name") or "",
+                            "callTs": ts,
+                            "taskIndex": task_index,
+                            "key": tool_call_id,
+                            "index": mi,
+                        }
+                        open_spans[tool_call_id] = span
+                        tool_spans.append(span)
+            continue
+
+        if entry_type == "tool":
+            tool_call_id = entry.get("tool_call_id")
+            if isinstance(tool_call_id, str):
+                span = open_spans.get(tool_call_id)
+                if span is not None and "outputTs" not in span:
+                    span["outputTs"] = ts
+            continue
+
+    if pending_from is not None:
+        if task_index < 0:
+            task_index = 0
+        t = _ensure_task(task_stats, task_index)
+        for k in range(pending_from, len(messages)):
+            if msg_task[k] < 0:
+                msg_task[k] = task_index
+
+    for mi, ti in enumerate(msg_task):
+        if ti < 0:
+            continue
+        t = _ensure_task(task_stats, ti)
+        if t["messageFrom"] < 0:
+            t["messageFrom"] = mi
+        t["messageTo"] = mi
+        ts = messages[mi].get("timestamp") or ""
+        if ts:
+            t["endTs"] = ts
+
+    tasks = [task_stats[k] for k in sorted(task_stats)]
+    elapsed_ms = 0
+    for t in tasks:
+        dur = _ms_between(t["startTs"], t["endTs"]) if t["startTs"] else 0
+        elapsed_ms += dur or 0
+
+    rounds = _build_rounds(messages, msg_task, tasks, model_segments, tool_spans, requests, meta)
+    if has_timeline and (open_request is not None or continuation) and rounds and not rounds[-1].get("compaction"):
+        rounds[-1]["inFlight"] = True
+    out = {
+        "elapsedMs": elapsed_ms,
+        "hasTimeline": has_timeline,
+        "requests": requests,
+        "tasks": tasks,
+        "modelSegments": model_segments,
+        "toolSpans": tool_spans,
+        "otherSpans": [],
+        "reconnectCount": reconnect_count,
+        "compactionCount": compaction_count,
+        "usageTrend": usage_trend,
+        "messageTask": msg_task,
+        "meta": meta,
+        "rounds": rounds,
+        "totals": _totals(
+            rounds,
+            requests,
+            elapsed_ms,
+            compaction_count,
+            ttfts,
+            prefix_reuse_steps=prefix_reuse_steps,
+            prefix_reuse_hits=prefix_reuse_hits,
+            cache_cliffs=cache_cliff_count,
+        ),
+    }
+    if lite:
+        for key in ("requests", "tasks", "modelSegments", "toolSpans", "otherSpans", "usageTrend", "messageTask"):
+            out.pop(key)
+        for r in rounds:
+            r.pop("entries")
+            for c in r["calls"]:
+                c.pop("body")
+    return out
+
+
+def lite_view(analysis: Dict[str, Any], *, calls: bool = True) -> Dict[str, Any]:
+    """The ``lite`` form of a full analysis, as a copy; ``analysis`` is untouched.
+
+    What ``analyze_entries(..., lite=True)`` returns, derived from a result that
+    is already in hand, so a caller that keeps the full analysis (bodies and
+    all) can serve both the page and its per-call lookups from one scan.
+    ``calls=False`` also drops every round's call list: the numbers a footer
+    needs (time, tokens, cost) are on the round itself.
+    """
+    out = {
+        k: v for k, v in analysis.items()
+        if k not in ("requests", "tasks", "modelSegments", "toolSpans", "otherSpans", "usageTrend", "messageTask")
+    }
+    # The caller stamps session fields onto meta; do not write through to the original.
+    out["meta"] = dict(analysis["meta"])
+    rounds = []
+    for r in analysis["rounds"]:
+        slim = {k: v for k, v in r.items() if k != "entries"}
+        if calls:
+            slim["calls"] = [{k: v for k, v in c.items() if k != "body"} for c in r["calls"]]
+        else:
+            slim.pop("calls", None)
+        rounds.append(slim)
+    out["rounds"] = rounds
+    return out
+
+
+def call_body_in(analysis: Dict[str, Any], index: int) -> Optional[Dict[str, Any]]:
+    """The body of the call at log line ``index`` in a full ``analysis``, or None."""
+    for r in analysis["rounds"]:
+        for c in r["calls"]:
+            if c["index"] == index:
+                return c["body"]
+    return None
+
+
+def search_calls_in(analysis: Dict[str, Any], query: str, limit: int = 500) -> List[int]:
+    """Indices of calls in a full ``analysis`` whose text contains ``query`` (case-insensitive).
+
+    Searches what the page can show for a call: its summary, tool name,
+    result line and every body field (arguments, result, thinking, reply).
+    """
+    needle = query.strip().lower()
+    if not needle:
+        return []
+    hits: List[int] = []
+    for r in analysis["rounds"]:
+        for c in r["calls"]:
+            texts = [c.get("summary"), c.get("toolName"), c.get("resultSummary")]
+            texts.extend(v for v in c["body"].values() if isinstance(v, str))
+            if any(needle in t.lower() for t in texts if t):
+                hits.append(c["index"])
+                if len(hits) >= limit:
+                    return hits
+    return hits
+
+
+def call_body(entries: Iterable[Dict[str, Any]], index: int) -> Optional[Dict[str, Any]]:
+    """The body of the call that starts at log line ``index``, or None."""
+    return call_body_in(analyze_entries(entries), index)
+
+
+def search_calls(entries: Iterable[Dict[str, Any]], query: str, limit: int = 500) -> List[int]:
+    """Indices of calls whose text contains ``query`` (case-insensitive)."""
+    return search_calls_in(analyze_entries(entries), query, limit)
+
+
+def _snippet_around(text: str, needle: str, radius_before: int = 24, radius_after: int = 56) -> str:
+    flat = " ".join(text.split())
+    idx = flat.lower().find(needle)
+    if idx < 0:
+        return _clip(flat, 80)
+    start = max(0, idx - radius_before)
+    end = min(len(flat), idx + len(needle) + radius_after)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(flat) else ""
+    return f"{prefix}{flat[start:end]}{suffix}"
+
+
+def search_conversation(
+    entries: Iterable[Dict[str, Any]],
+    query: str,
+    max_hits: int = 8,
+) -> List[Dict[str, Any]]:
+    """Match ``query`` against user queries and assistant answers in a session log."""
+    needle = " ".join(query.strip().lower().split())
+    if not needle:
+        return []
+    hits: List[Dict[str, Any]] = []
+    turn = 0
+    seen_turn_role: set = set()
+    for e in mark_window_replays([e for e in entries if isinstance(e, dict)]):
+        if is_window_replay(e) and e.get("type") != "user":
+            continue
+        kind = e.get("type")
+        if kind == "user":
+            view = classify_user(e)
+            if view.automated:
+                continue
+            clean = strip_image_markers(view.text).strip()
+            if view.starts_turn:
+                turn += 1
+            if not clean:
+                continue
+            if needle in " ".join(clean.lower().split()) and (turn, "user") not in seen_turn_role:
+                seen_turn_role.add((turn, "user"))
+                hits.append({
+                    "turn": max(1, turn),
+                    "role": "user",
+                    "snippet": _snippet_around(clean, needle),
+                })
+        elif kind == "assistant":
+            text = str(e.get("content") or "").strip()
+            if not text:
+                continue
+            if needle in " ".join(text.lower().split()) and (turn, "assistant") not in seen_turn_role:
+                seen_turn_role.add((turn, "assistant"))
+                hits.append({
+                    "turn": max(1, turn),
+                    "role": "assistant",
+                    "snippet": _snippet_around(text, needle),
+                })
+        if len(hits) >= max_hits:
+            break
+    return hits
+
+
+def _include_shadowed_question(entries: List[Dict[str, Any]], start: int) -> int:
+    """Pull the unanswered question re-logged by the boundary at ``start``.
+
+    The row immediately before an auto compact is logged again behind the
+    new window's preamble. A page that starts at the boundary would leave
+    that first copy on the previous page, and the chat then shows it twice.
+    A reply between the question and the boundary means it was answered.
+    """
+    if start <= 0 or entries[start].get("type") != "compact_boundary":
+        return start
+    tail_user = None
+    for entry in entries[start + 1:]:
+        if entry.get("type") == "compact_boundary":
+            break
+        if entry.get("type") == "user" and classify_user(entry).starts_turn:
+            tail_user = entry
+            break
+    if tail_user is None:
+        return start
+    tail_prose = classify_user(tail_user).text.strip()
+    if not tail_prose:
+        return start
+    prev = entries[start - 1]
+    if prev.get("type") != "user":
+        return start
+    prev_view = classify_user(prev)
+    if prev_view.automated or prev_view.steer or prev_view.text.strip() != tail_prose:
+        return start
+    return start - 1
+
+
+def with_row_views(
+    entries: Iterable[Dict[str, Any]], turns_before: int = 0, *, projected: bool = False,
+) -> List[Dict[str, Any]]:
+    """Copies of ``entries`` whose user and tool rows carry ``row`` (``rows.row_payload``).
+
+    A user row a person's turn starts at also gets ``row["turn"]``: its 1-based
+    number from the start of the log, given ``turns_before`` turns precede
+    ``entries``. Search hits and "jump to turn" use the same number.
+
+    The Web client draws from ``row`` and never parses ``content`` itself.
+    """
+    out: List[Dict[str, Any]] = []
+    turn = turns_before
+    for e in entries:
+        payload = row_payload(e) if isinstance(e, dict) else None
+        if payload is None:
+            out.append(e)
+            continue
+        if e.get("type") == "user" and classify_user(e).starts_turn:
+            turn += 1
+            payload["turn"] = turn
+        row = {**e, "row": payload}
+        if projected:
+            row.pop("content", None)  # Chat already consumes row.text, images and steers.
+        out.append(row)
+    return out
+
+
+def chat_turn_page(
+    entries: Iterable[Dict[str, Any]],
+    turns: int,
+    before: Optional[int] = None,
+    include_turn: Optional[int] = None,
+    *,
+    projected: bool = False,
+) -> Dict[str, Any]:
+    """One turn-aligned backwards page of conversation rows for the chat view.
+
+    Drops ``type="event"`` trace markers (which ``eventsToChatMsgs`` ignores)
+    and cuts at the ``turns``-th non-automated ``user`` row from ``before``
+    (or the end). An immediately preceding ``compact_boundary`` stays with
+    the ``<context_window>`` user row that follows it, and so does the
+    unanswered question that boundary re-logged, so a later page does not
+    show that question a second time above the card.
+
+    ``include_turn`` (1-based, counted from the start of the log the way
+    ``older_turns`` is) reaches back further when the page would stop short of
+    it: the page then starts one turn before that turn, for context. A caller
+    jumping to an old turn (a search hit) gets it in one read instead of paging
+    back ``turns`` at a time, each page costing a scan of the whole file.
+    """
+    chat_entries = [
+        e for e in mark_window_replays([
+            e for e in entries
+            if isinstance(e, dict) and e.get("type") in _CHAT_ENTRY_TYPES
+        ])
+        # A replayed assistant/tool row is a copy of one above the boundary;
+        # the replayed user row stays: it carries the new window's preamble.
+        if e.get("type") == "user" or not is_window_replay(e)
+    ]
+    total = len(chat_entries)
+    end = min(total, max(0, before)) if before is not None else total
+    turn_starts = [
+        i for i in range(end)
+        if chat_entries[i].get("type") == "user" and classify_user(chat_entries[i]).starts_turn
+    ]
+    # How many turns before `end` the page keeps: at least `turns`, and enough
+    # to take in `include_turn` plus the turn before it.
+    keep = turns
+    if include_turn is not None and include_turn >= 1:
+        keep = max(keep, len(turn_starts) - max(0, include_turn - 2))
+    if len(turn_starts) <= keep:
+        start = 0
+        older_turns = 0
+    else:
+        start = turn_starts[-keep]
+        older_turns = len(turn_starts) - keep
+        while start > 0 and (
+            chat_entries[start - 1].get("type") == "compact_boundary"
+            or (
+                chat_entries[start - 1].get("type") == "user"
+                and classify_user(chat_entries[start - 1]).is_pure_window
+            )
+        ):
+            start -= 1
+        attached = _include_shadowed_question(chat_entries, start)
+        if attached < start:
+            if attached in turn_starts:
+                older_turns -= 1
+            start = attached
+    return {
+        "offset": start,
+        "limit": end - start,
+        "total": total,
+        "events": with_row_views(chat_entries[start:end], older_turns, projected=projected),
+        "has_more": start > 0,
+        "next_before": start,
+        "older_turns": older_turns,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Round view — what the Trace page draws per user turn.
+#
+# The lifecycle events are timestamps without bodies (a `thinking` row says
+# only "reasoning ended here"), and the bodies live in the conversation rows
+# that the same turn wrote. Pairing them is done here, once, so the SPA never
+# has to guess which assistant message a marker belongs to: within a task the
+# k-th `thinking` event is the k-th assistant row carrying reasoning, and the
+# same for `text`. Tool calls need no counting — they carry the id.
+# ---------------------------------------------------------------------------
+
+
+def _round_indices(msg_task: List[int], task_count: int) -> Dict[int, List[int]]:
+    """Group message indices by task, giving unassigned rows to a neighbour.
+
+    The prelude events (`session_meta`, `tool_list_ready`, `system_prompt`) and
+    anything else written before the turn's first `request_begin` scan as task
+    -1, because the user row that opens the task is persisted later. They
+    belong on screen to the round they configured, so they attach forward to
+    the next task that does exist.
+    """
+    owner = list(msg_task)
+    next_task = -1
+    for mi in range(len(owner) - 1, -1, -1):
+        if owner[mi] >= 0:
+            next_task = owner[mi]
+        elif next_task >= 0:
+            owner[mi] = next_task
+    if task_count > 0:
+        last = task_count - 1
+        for mi, ti in enumerate(owner):
+            if ti < 0:
+                owner[mi] = last
+    grouped: Dict[int, List[int]] = {}
+    for mi, ti in enumerate(owner):
+        if ti >= 0:
+            grouped.setdefault(ti, []).append(mi)
+    return grouped
+
+
+def _tool_call_arguments(messages: List[Dict[str, Any]]) -> Dict[str, Tuple[str, str]]:
+    """Map tool_call_id → (tool name, raw argument string) over the whole file."""
+    out: Dict[str, Tuple[str, str]] = {}
+    for entry in messages:
+        if entry.get("type") != "assistant":
+            continue
+        for tc in entry.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            call_id = tc.get("id") or tc.get("tool_call_id")
+            if not call_id:
+                continue
+            out[str(call_id)] = (
+                str(tc.get("tool_name") or fn.get("name") or ""),
+                str(fn.get("arguments") or ""),
+            )
+    return out
+
+
+def _pair_markers(messages: List[Dict[str, Any]], indices: List[int]) -> Dict[int, int]:
+    """Resolve `thinking` / `text` event rows to the assistant row they describe."""
+    paired: Dict[int, int] = {}
+    for name, field in (("thinking", "reasoning_content"), ("text", "content")):
+        events = [
+            mi for mi in indices
+            if messages[mi].get("type") == "event" and messages[mi].get("name") == name
+        ]
+        bodies = [
+            mi for mi in indices
+            if messages[mi].get("type") == "assistant"
+            and isinstance(messages[mi].get(field), str)
+            and messages[mi][field].strip()
+        ]
+        for ev_mi, body_mi in zip(events, bodies):
+            paired[ev_mi] = body_mi
+    return paired
+
+
+def _system_prompt_tokens(entry: Dict[str, Any], model_id: Optional[str] = None) -> int:
+    """Token count for a ``system_prompt`` event.
+
+    New logs store ``tokens`` at write time. Older logs only have the string
+    (and a ``chars`` field we no longer display); recount from content.
+    """
+    tokens = entry.get("tokens")
+    if isinstance(tokens, int) and tokens >= 0:
+        return tokens
+    content = entry.get("content") or ""
+    if not isinstance(content, str) or not content:
+        return 0
+    return count_text_tokens(content, model_id or "gpt-4o")
+
+
+# Subagent steps carried in a ``task`` row; a 50-turn run lists 50 tools.
+TASK_STEP_CAP = 60
+TASK_RESULT_CAP = 20000
+
+
+def _task_call_fields(raw_args: Any) -> Optional[Dict[str, Any]]:
+    """``task`` arguments the Trace page shows as a header, not as JSON."""
+    try:
+        args = fast_json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(args, dict):
+        return None
+    out = {
+        "description": str(args.get("description") or ""),
+        "subagentType": str(args.get("subagent_type") or "explore"),
+    }
+    for src, dst in (
+        ("prompt", "prompt"),
+        ("timeout", "timeout"),
+        ("max_turns", "maxTurns"),
+        ("resume_from_run_id", "resumeFrom"),
+        ("model_tier", "modelTier"),
+        ("model", "model"),
+    ):
+        if args.get(src) not in (None, ""):
+            out[dst] = args[src]
+    return out
+
+
+def _task_result_fields(content: Any) -> Optional[Dict[str, Any]]:
+    """The ``task`` tool's JSON result, flattened for display.
+
+    Parsed here rather than in the page: ``detail`` is capped at
+    DETAIL_CHAR_CAP, and a long subagent report would cut the JSON in half.
+    """
+    try:
+        data = fast_json.loads(content) if isinstance(content, str) else content
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or "success" not in data:
+        return None
+    steps = []
+    for step in data.get("tool_calls_summary") or []:
+        if isinstance(step, dict):
+            steps.append({"name": str(step.get("name") or ""), "info": _clip(step.get("info") or "", 200)})
+    status = data.get("status") or ("completed" if data.get("success") else "error")
+    out: Dict[str, Any] = {
+        "success": bool(data.get("success")),
+        "status": str(status),
+        "subagentType": str(data.get("subagent_type") or ""),
+        "subagentName": str(data.get("subagent_name") or data.get("subagent_type") or ""),
+        "toolCount": int(data.get("tool_count") or len(steps)),
+        "steps": steps[:TASK_STEP_CAP],
+        "stepsTruncated": max(0, len(steps) - TASK_STEP_CAP),
+        "result": _detail(str(data.get("result") or ""))[:TASK_RESULT_CAP],
+        "error": str(data.get("error") or ""),
+    }
+    elapsed = data.get("execution_time")
+    if elapsed is None:
+        elapsed = data.get("elapsed_seconds")
+    if isinstance(elapsed, (int, float)):
+        out["executionMs"] = int(round(elapsed * 1000))
+    if data.get("run_id"):
+        out["runId"] = str(data["run_id"])
+    if data.get("child_session_id"):
+        out["childSessionId"] = str(data["child_session_id"])
+    if data.get("transcript_path"):
+        out["transcriptPath"] = str(data["transcript_path"])
+    if data.get("model"):
+        out["model"] = str(data["model"])
+    if data.get("model_tier"):
+        out["modelTier"] = str(data["model_tier"])
+    return out
+
+
+def _resolve_legacy_task_model(
+    subagent_type: str,
+    explicit_tier: str,
+    meta: Optional[Dict[str, Any]],
+) -> Tuple[str, str]:
+    """Resolve ``(model_label, model_tier)`` for a ``task`` row when older logs did not record ``model``."""
+    from agentica.subagents import get_subagent_config
+
+    cfg = get_subagent_config(subagent_type or "explore")
+    tier = (
+        explicit_tier
+        if explicit_tier in ("auxiliary", "main")
+        else (cfg.model_tier if cfg is not None else "auxiliary")
+    )
+    meta_dict = meta or {}
+    main_model = str(meta_dict.get("model") or "").strip()
+    main_provider = str(meta_dict.get("provider") or "").strip().lower()
+    if not main_model:
+        return "", tier
+    main_label = f"{main_provider}/{main_model}" if main_provider and "/" not in main_model else main_model
+    if tier == "main":
+        return main_label, "main"
+    try:
+        from agentica.config.profiles import get_profiles
+
+        for prof in get_profiles().values():
+            if not isinstance(prof, dict) or prof.get("model_name") != main_model:
+                continue
+            aux = prof.get("auxiliary_model")
+            if isinstance(aux, dict) and aux.get("model_name"):
+                aux_name = str(aux["model_name"]).strip()
+                aux_prov = str(aux.get("model_provider") or prof.get("model_provider") or "").strip().lower()
+                return (f"{aux_prov}/{aux_name}" if aux_prov and "/" not in aux_name else aux_name), "auxiliary"
+    except Exception:
+        pass
+    return main_label, tier
+
+
+def _entry_row(
+    messages: List[Dict[str, Any]],
+    mi: int,
+    paired: Dict[int, int],
+    consumed: set,
+    args_by_id: Dict[str, Tuple[str, str]],
+    meta: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    entry = messages[mi]
+    entry_type = entry.get("type", "")
+    ts = entry.get("timestamp") or ""
+    row: Dict[str, Any] = {"index": mi, "ts": ts, "summary": "", "detail": ""}
+
+    if entry_type == "event":
+        name = entry.get("name") or "event"
+        row["kind"] = name
+        if name == "session_meta":
+            row["summary"] = " · ".join(
+                str(x) for x in (entry.get("model"), entry.get("provider")) if x
+            )
+            row["detail"] = _pretty_json({
+                k: entry.get(k) for k in ("model", "provider", "context_window", "tool_count")
+            })
+        elif name == "tool_list_ready":
+            tools = entry.get("tools") if isinstance(entry.get("tools"), list) else []
+            row["summary"] = f"{entry.get('count') or len(tools)} tools"
+            row["detail"] = "\n".join(str(t) for t in tools)
+        elif name == "system_prompt":
+            content = entry.get("content") or ""
+            row["summary"] = f"{_system_prompt_tokens(entry)} tokens"
+            row["detail"] = _detail(content)
+        elif name == "request_end":
+            row["summary"] = f"status={entry.get('status') or 'unknown'}"
+        elif name == "token_usage":
+            request = entry.get("request") if isinstance(entry.get("request"), dict) else {}
+            row["summary"] = " ".join(f"{k}={v}" for k, v in request.items())
+            row["detail"] = _pretty_json(request)
+        elif name == "approval_decision":
+            decision = entry.get("decision") or ""
+            tool = entry.get("tool") or ""
+            row["toolCallId"] = str(entry.get("tool_call_id") or "")
+            wait_s = entry.get("wait_s")
+            grant = entry.get("grant") if isinstance(entry.get("grant"), dict) else None
+            parts = [str(decision), str(tool)]
+            if isinstance(wait_s, (int, float)):
+                parts.append(f"{wait_s:.2f}s")
+            if grant and grant.get("scope") == "similar":
+                label = (
+                    grant.get("command_class")
+                    or grant.get("tool")
+                    or (grant.get("paths") or [None])[0]
+                )
+                if label:
+                    parts.append(f"similar={label}")
+            row["summary"] = " ".join(p for p in parts if p).strip()
+            detail = {
+                k: entry[k]
+                for k in (
+                    "tool", "tool_call_id", "decision", "wait_s", "mode",
+                    "question", "preview", "options", "similar_label",
+                    "arguments", "grant",
+                )
+                if k in entry and entry[k] is not None
+            }
+            row["detail"] = _pretty_json(detail) if detail else ""
+        elif name == "tool_call":
+            call_id = str(entry.get("tool_call_id") or "")
+            tool_name, raw_args = args_by_id.get(call_id, ("", ""))
+            row["toolName"] = entry.get("tool_name") or tool_name
+            row["toolCallId"] = call_id
+            if isinstance(entry.get("model"), str) and entry["model"].strip():
+                row["toolModel"] = entry["model"].strip()
+            row["summary"] = f"{row['toolName']} {_clip(raw_args, SUMMARY_CHAR_CAP)}".strip()
+            row["detail"] = _detail(_pretty_json(raw_args)) if raw_args else ""
+            if row["toolName"] == "task":
+                task = _task_call_fields(raw_args)
+                if task is not None:
+                    fallback_model, fallback_tier = _resolve_legacy_task_model(
+                        str(task.get("subagentType") or "explore"),
+                        str(task.get("modelTier") or "").strip().lower(),
+                        meta,
+                    )
+                    resolved_model = row.get("toolModel") or str(task.get("model") or "") or fallback_model
+                    if resolved_model:
+                        row["toolModel"] = resolved_model
+                    if fallback_tier:
+                        row["toolModelTier"] = fallback_tier
+                    row["task"] = task
+                    if task["description"]:
+                        row["summary"] = f"task {_clip(task['description'], SUMMARY_CHAR_CAP)}"
+        elif name in ("thinking", "text"):
+            body_mi = paired.get(mi)
+            if body_mi is not None:
+                field = "reasoning_content" if name == "thinking" else "content"
+                body = messages[body_mi].get(field) or ""
+                row["summary"] = _clip(body, SUMMARY_CHAR_CAP)
+                row["detail"] = _detail(body)
+        return row
+
+    if entry_type == "user":
+        view = classify_user(entry)
+        content = view.text
+        if view.automated:
+            # A background command's / subagent's report or a peer message:
+            # it opens a round, but nobody typed it.
+            row["kind"] = "automated"
+        elif view.is_pure_window:
+            row["kind"] = "compact_boundary"
+            content = entry.get("content") or ""
+        else:
+            row["kind"] = "steering" if view.steer else "user"
+        row["summary"] = _clip(content, SUMMARY_CHAR_CAP)
+        row["detail"] = _detail(content)
+        return row
+
+    if entry_type == "assistant":
+        if mi in consumed:
+            return None
+        # No `text` / `thinking` marker claimed this row: either a session
+        # recorded before the events existed, or a turn whose events were lost.
+        # Showing the message itself is the only honest option.
+        content = entry.get("content") or ""
+        reasoning = entry.get("reasoning_content") or ""
+        row["kind"] = "assistant"
+        row["summary"] = _clip(content or reasoning, SUMMARY_CHAR_CAP)
+        row["detail"] = _detail(f"{reasoning}\n\n---\n\n{content}" if reasoning and content else (content or reasoning))
+        return row
+
+    if entry_type in ("tool", "tool_audit"):
+        content = entry.get("content") or ""
+        row["kind"] = "tool_result"
+        row["toolName"] = entry.get("tool_name") or ""
+        row["toolCallId"] = entry.get("tool_call_id") or ""
+        row["isError"] = tool_error_of(entry)
+        row["summary"] = _clip(content, SUMMARY_CHAR_CAP)
+        row["detail"] = _detail(content)
+        if row["toolName"] == "task":
+            task = _task_result_fields(content)
+            if task is not None:
+                fallback_model, fallback_tier = _resolve_legacy_task_model(
+                    str(task.get("subagentType") or "explore"),
+                    str(task.get("modelTier") or "").strip().lower(),
+                    meta,
+                )
+                if not task.get("model") and fallback_model:
+                    task["model"] = fallback_model
+                if not task.get("modelTier") and fallback_tier:
+                    task["modelTier"] = fallback_tier
+                if task.get("model"):
+                    row["toolModel"] = task["model"]
+                if task.get("modelTier"):
+                    row["toolModelTier"] = task["modelTier"]
+                row["task"] = task
+                head = task["subagentName"] or "task"
+                body = task["error"] if not task["success"] and task["error"] else task["result"]
+                row["summary"] = _clip(f"{head} · {task['status']} · {body}", SUMMARY_CHAR_CAP)
+        metrics = entry.get("metrics") if isinstance(entry.get("metrics"), dict) else {}
+        seconds = metrics.get("time")
+        if isinstance(seconds, (int, float)):
+            row["durationMs"] = int(round(seconds * 1000))
+        return row
+
+    if entry_type == "compact_boundary":
+        summary = entry.get("summary") or ""
+        row["kind"] = "compact_boundary"
+        row["summary"] = _clip(summary, SUMMARY_CHAR_CAP)
+        row["detail"] = _detail(summary)
+        return row
+
+    if entry_type == "goal":
+        row["kind"] = "goal"
+        row["detail"] = _pretty_json(entry.get("goal"))
+        row["summary"] = _clip(row["detail"], SUMMARY_CHAR_CAP)
+        return row
+
+    return None
+
+
+def _phase_breakdown(
+    task: Dict[str, Any],
+    model_segments: List[Dict[str, Any]],
+    tool_spans: List[Dict[str, Any]],
+    duration_ms: int,
+) -> Dict[str, int]:
+    """Split a round's wall clock into the phases the timeline bar stacks.
+
+    `other` is the remainder — queueing, compression, the runner's own work —
+    and is a residual rather than a measurement, so it is clamped at zero: a
+    streamed reply and a parallel tool batch genuinely overlap, and the bar
+    must not go negative when they do.
+    """
+    kind_to_phase = {"thinking": "thinking", "text": "text", "tool_call": "toolArgs"}
+    phases = {"thinking": 0, "text": 0, "toolArgs": 0, "toolWait": 0, "toolExec": 0, "other": 0}
+    ti = task["taskIndex"]
+    for seg in model_segments:
+        if seg["taskIndex"] != ti:
+            continue
+        phase = kind_to_phase.get(seg["kind"])
+        if phase is None:
+            continue
+        phases[phase] += _ms_between(seg["startTs"], seg["endTs"]) or 0
+    for span in tool_spans:
+        if span["taskIndex"] != ti:
+            continue
+        approval_ts = span.get("approvalTs")
+        if approval_ts:
+            phases["toolWait"] += _ms_between(span["callTs"], approval_ts) or 0
+        output_ts = span.get("outputTs")
+        if output_ts:
+            phases["toolExec"] += _ms_between(approval_ts or span["callTs"], output_ts) or 0
+    phases["other"] = max(0, duration_ms - sum(phases.values()))
+    return phases
+
+
+def _build_rounds(
+    messages: List[Dict[str, Any]],
+    msg_task: List[int],
+    tasks: List[Dict[str, Any]],
+    model_segments: List[Dict[str, Any]],
+    tool_spans: List[Dict[str, Any]],
+    requests: List[Dict[str, Any]],
+    meta: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    grouped = _round_indices(msg_task, len(tasks))
+    args_by_id = _tool_call_arguments(messages)
+    model_id = meta.get("model")
+    rounds: List[Dict[str, Any]] = []
+
+    for task in tasks:
+        ti = task["taskIndex"]
+        indices = grouped.get(ti, [])
+        paired = _pair_markers(messages, indices)
+        consumed = set(paired.values())
+        entries: List[Dict[str, Any]] = []
+        for mi in indices:
+            row = _entry_row(messages, mi, paired, consumed, args_by_id, meta)
+            if row is not None:
+                entries.append(row)
+
+        duration_ms = (_ms_between(task["startTs"], task["endTs"]) or 0) if task["startTs"] else 0
+        task_requests = [r for r in requests if r["taskIndex"] == ti]
+        tool_results = [
+            messages[mi] for mi in indices if messages[mi].get("type") == "tool"
+        ]
+        tool_errors = sum(1 for r in tool_results if tool_error_of(r))
+        tokens = task["tokens"]
+        title = next((e["summary"] for e in entries if e["kind"] == "user"), "")
+        automated = not title and any(e["kind"] == "automated" for e in entries)
+        if automated:
+            title = next(e["summary"] for e in entries if e["kind"] == "automated")
+        if not title:
+            title = "Context compaction" if task.get("compaction") else f"Round {ti + 1}"
+
+        llm_ms = task["llmMs"]
+        spans_by_id = {s["toolCallId"]: s for s in tool_spans if s["taskIndex"] == ti}
+        # The reply bubble the chat draws for this round ends at its last
+        # assistant / tool row and carries that row's uuid: the footer is
+        # matched by it, not by counting bubbles.
+        reply_uuid = next(
+            (
+                str(messages[mi]["uuid"]) for mi in reversed(indices)
+                if messages[mi].get("type") in ("assistant", "tool", "tool_audit") and messages[mi].get("uuid")
+            ),
+            "",
+        )
+        rounds.append({
+            "taskIndex": ti,
+            "replyUuid": reply_uuid,
+            "title": title,
+            "automated": automated,
+            "compaction": bool(task.get("compaction")),
+            "startTs": task["startTs"],
+            "endTs": task["endTs"],
+            "durationMs": duration_ms,
+            "llmMs": llm_ms,
+            "requests": len(task_requests),
+            "waitMs": sum(r.get("approvalWaitMs") or 0 for r in task_requests),
+            "toolCalls": sum(1 for s in tool_spans if s["taskIndex"] == ti),
+            "toolResults": len(tool_results),
+            "toolErrors": tool_errors,
+            "tokens": _token_view(tokens),
+            "costUsd": _cost(model_id, tokens),
+            "tps": (tokens["output"] / (llm_ms / 1000)) if llm_ms > 0 else 0.0,
+            "phases": _phase_breakdown(task, model_segments, tool_spans, duration_ms),
+            "calls": _round_calls(entries, task_requests, spans_by_id),
+            "entries": entries,
+        })
+    return rounds
+
+
+# Rows the call list never shows: the prelude is in ``meta``, and the request
+# markers are folded into the model call they open and close.
+_FOLDED_KINDS = {"session_meta", "tool_list_ready", "request_begin", "request_end", "token_usage"}
+
+
+def _round_calls(
+    entries: List[Dict[str, Any]],
+    requests: List[Dict[str, Any]],
+    spans_by_id: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """A round as the Trace page lists it: prompts, model calls, tool calls.
+
+    A model call is one request: its thinking and reply bodies, tokens and
+    duration. A tool call is the call and its result paired by id, with the
+    approval wait split from the run. Bodies sit under ``body`` so the lite
+    payload can drop them in one place.
+    """
+    by_begin = {r["index"]: r for r in requests if "index" in r}
+    calls: List[Dict[str, Any]] = []
+    tools: Dict[str, Dict[str, Any]] = {}
+    tc_refs: Dict[str, Dict[str, Any]] = {}
+    model: Optional[Dict[str, Any]] = None
+
+    for e in entries:
+        kind = e["kind"]
+        if kind == "request_begin":
+            req = by_begin.get(e["index"], {})
+            model = {
+                "kind": "model",
+                "index": e["index"],
+                "ts": e["ts"],
+                "startTs": req.get("beginTs") or e["ts"],
+                "endTs": req.get("endTs") or "",
+                "summary": "",
+                "durationMs": req.get("durationMs"),
+                "waitMs": req.get("approvalWaitMs") or 0,
+                "status": req.get("status") or "",
+                "tokens": _token_view(req["tokens"]) if req.get("tokens") else None,
+                "toolCalls": 0,
+                "body": {"thinking": "", "text": "", "toolCalls": []},
+            }
+            calls.append(model)
+            continue
+        if kind in _FOLDED_KINDS:
+            continue
+        if kind in ("thinking", "text") and model is not None:
+            body = model["body"]
+            body[kind] = f"{body[kind]}\n\n{e['detail']}" if body[kind] else e["detail"]
+            if kind == "text" or not model["summary"]:
+                model["summary"] = e["summary"]
+            continue
+        if kind == "tool_call":
+            call_id = e.get("toolCallId") or ""
+            span = spans_by_id.get(call_id, {})
+            row = {
+                "kind": "tool",
+                "index": e["index"],
+                "ts": e["ts"],
+                "startTs": e["ts"],
+                "endTs": span.get("outputTs") or "",
+                "toolName": e.get("toolName") or "",
+                "toolCallId": call_id,
+                "summary": e["summary"],
+                "isError": False,
+                "durationMs": None,
+                "waitMs": (_ms_between(span["callTs"], span["approvalTs"]) or 0) if span.get("approvalTs") else 0,
+                "decision": span.get("decision") or "",
+                "body": {"args": e["detail"], "result": "", "approval": ""},
+            }
+            if e.get("task"):
+                row["body"]["taskCall"] = e["task"]
+            if e.get("toolModel"):
+                row["toolModel"] = e["toolModel"]
+            if e.get("toolModelTier"):
+                row["toolModelTier"] = e["toolModelTier"]
+            if model is not None:
+                model["toolCalls"] += 1
+                tc_ref = {
+                    "index": e["index"],
+                    "toolCallId": call_id,
+                    "toolName": e.get("toolName") or "",
+                    "summary": e["summary"],
+                    "args": e["detail"],
+                    "resultSummary": "",
+                    "isError": False,
+                    "durationMs": None,
+                }
+                if row.get("toolModel"):
+                    tc_ref["toolModel"] = row["toolModel"]
+                if row.get("toolModelTier"):
+                    tc_ref["toolModelTier"] = row["toolModelTier"]
+                model["body"]["toolCalls"].append(tc_ref)
+                if call_id:
+                    tc_refs[call_id] = tc_ref
+            tools[call_id] = row
+            calls.append(row)
+            continue
+        if kind == "approval_decision":
+            row = tools.get(e.get("toolCallId") or "")
+            if row is not None:
+                row["body"]["approval"] = e["detail"]
+            continue
+        if kind == "tool_result":
+            call_id = e.get("toolCallId") or ""
+            row = tools.get(call_id)
+            if row is None:
+                # Logs older than the tool_call event: the result is all there is.
+                row = {
+                    "kind": "tool", "index": e["index"], "ts": e["ts"], "startTs": "", "endTs": "",
+                    "toolName": e.get("toolName") or "", "toolCallId": call_id, "summary": "",
+                    "isError": False, "durationMs": None, "waitMs": 0, "decision": "",
+                    "body": {"args": "", "result": "", "approval": ""},
+                }
+                tools[call_id] = row
+                calls.append(row)
+            row["isError"] = bool(e.get("isError"))
+            row["resultSummary"] = e["summary"]
+            row["body"]["result"] = e["detail"]
+            if e.get("task"):
+                row["body"]["taskResult"] = e["task"]
+            if e.get("toolModel"):
+                row["toolModel"] = e["toolModel"]
+            if e.get("toolModelTier"):
+                row["toolModelTier"] = e["toolModelTier"]
+            if e.get("durationMs") is not None:
+                row["durationMs"] = e["durationMs"]
+            elif row["startTs"] and row["endTs"]:
+                row["durationMs"] = _ms_between(row["startTs"], row["endTs"])
+            tc_ref = tc_refs.get(call_id)
+            if tc_ref is not None:
+                tc_ref["resultSummary"] = e["summary"]
+                tc_ref["isError"] = bool(e.get("isError"))
+                tc_ref["durationMs"] = row["durationMs"]
+                if row.get("toolModel"):
+                    tc_ref["toolModel"] = row["toolModel"]
+                if row.get("toolModelTier"):
+                    tc_ref["toolModelTier"] = row["toolModelTier"]
+            continue
+        # user / steering / system_prompt / assistant (pre-event logs) /
+        # compact_boundary / goal: a row of their own, body as is.
+        if kind == "assistant" and not e["detail"].strip():
+            # Carried only tool calls, which are rows already.
+            continue
+        calls.append({
+            "kind": kind,
+            "index": e["index"],
+            "ts": e["ts"],
+            "summary": e["summary"],
+            "body": {"text": e["detail"]},
+        })
+    return calls
+
+
+def _cost(model_id: Optional[str], tokens: Dict[str, int]) -> Optional[float]:
+    """USD estimate from the shared pricing table, or None without a model id."""
+    if not model_id:
+        return None
+    tracker = CostTracker()
+    return tracker.record(
+        model_id=model_id,
+        input_tokens=tokens.get("input", 0),
+        output_tokens=tokens.get("output", 0),
+        cache_read_tokens=tokens.get("cacheRead", 0),
+        cache_write_tokens=tokens.get("cacheWrite", 0),
+    )
+
+
+def _totals(
+    rounds: List[Dict[str, Any]],
+    requests: List[Dict[str, Any]],
+    elapsed_ms: int,
+    compaction_count: int,
+    ttfts: List[float],
+    *,
+    prefix_reuse_steps: int = 0,
+    prefix_reuse_hits: int = 0,
+    cache_cliffs: int = 0,
+) -> Dict[str, Any]:
+    tokens = _empty_tokens()
+    for r in rounds:
+        for key in tokens:
+            tokens[key] += r["tokens"].get(key, 0)
+    llm_ms = sum(r["llmMs"] for r in rounds)
+    # Each call's own run time; parallel calls each count, as in the CLI.
+    tool_ms = sum(
+        c.get("durationMs") or 0 for r in rounds for c in r["calls"] if c["kind"] == "tool"
+    )
+    costs = [r["costUsd"] for r in rounds if r["costUsd"] is not None]
+    tool_results = sum(r["toolResults"] for r in rounds)
+    tool_errors = sum(r["toolErrors"] for r in rounds)
+    return {
+        "rounds": sum(1 for r in rounds if not r["compaction"]),
+        "requests": len(requests),
+        "toolCalls": sum(r["toolCalls"] for r in rounds),
+        "toolOk": tool_results - tool_errors,
+        "toolErrors": tool_errors,
+        "compactions": compaction_count,
+        "cacheCliffs": cache_cliffs,
+        "prefixReuseSteps": prefix_reuse_steps,
+        "prefixReuseHits": prefix_reuse_hits,
+        "tokens": _token_view(tokens),
+        "elapsedMs": elapsed_ms,
+        "llmMs": llm_ms,
+        "toolMs": tool_ms,
+        "ttftMs": int(round(sum(ttfts) / len(ttfts) * 1000)) if ttfts else None,
+        "waitMs": sum(r["waitMs"] for r in rounds),
+        "costUsd": sum(costs) if costs else None,
+        "tps": (tokens["output"] / (llm_ms / 1000)) if llm_ms > 0 else 0.0,
+    }
+
+
+def last_completed_round(entries: Iterable[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The latest non-compaction round — same numbers the Trace page draws.
+
+    Chat footer used to invent its own clock (gateway wall time around
+    ``chat_stream``), so tok/s and duration disagreed with View trace.
+    """
+    rounds = [
+        r for r in analyze_entries(entries).get("rounds") or []
+        if not r.get("compaction") and not r.get("inFlight")
+    ]
+    return rounds[-1] if rounds else None
+
+
+def _fmt_tokens(n: int) -> str:
+    if n >= 1_000_000:
+        v = n / 1_000_000
+        return f"{int(v)}M" if v == int(v) else f"{v:.1f}M"
+    if n >= 1_000:
+        v = n / 1_000
+        return f"{int(v)}K" if v == int(v) else f"{v:.1f}K"
+    return str(int(n))
+
+
+def _fmt_ms(ms: int) -> str:
+    if ms < 1000:
+        return f"{ms}ms"
+    seconds = ms / 1000
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    total = int(seconds)
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        text = f"{hours}h"
+        if minutes:
+            text += f"{minutes}m"
+        if secs:
+            text += f"{secs}s"
+        return text
+    return f"{minutes}m{secs}s" if secs else f"{minutes}m"
+
+
+def _fmt_cost(value: Optional[float]) -> str:
+    if value is None:
+        return "—"
+    if 0 < value < 0.00005:
+        return "<$0.0001"
+    if value < 0.00995:
+        return f"${value:.4f}"
+    return f"${value:.2f}"
+
+
+def format_trace_text(analysis: Dict[str, Any], *, round_n: Optional[int] = None) -> str:
+    """Plain-text Trace report shared by CLI ``/trace`` and SDK ``format_trace``.
+
+    ``round_n`` is 1-based into ``analysis["rounds"]``. ``None`` prints the
+    session overview (Web Trace header + round list).
+    """
+    lines: List[str] = []
+    file_info = analysis.get("file") or {}
+    name = file_info.get("name") or ""
+    sid = analysis.get("session_id") or ""
+    if name and sid:
+        lines.append(f"Trace  {name} ({sid})")
+    elif sid:
+        lines.append(f"Trace  {sid}")
+    else:
+        lines.append("Trace")
+    path = file_info.get("path") or ""
+    size = file_info.get("sizeBytes")
+    if path:
+        size_s = f"  ({format_file_size(size)})" if isinstance(size, int) and size else ""
+        lines.append(f"  File: {path}{size_s}")
+    meta = analysis.get("meta") or {}
+    model = " / ".join(str(x) for x in (meta.get("provider"), meta.get("model")) if x)
+    loc = " · ".join(str(x) for x in (model, meta.get("cwd"), meta.get("gitBranch")) if x)
+    if loc:
+        lines.append(f"  {loc}")
+    totals = analysis.get("totals") or {}
+    tok = totals.get("tokens") or {}
+    err = totals.get("toolErrors") or 0
+    err_s = f" ({err} err)" if err else ""
+    lines.append(
+        f"  Totals: {totals.get('rounds', 0)} rounds · "
+        f"{_fmt_tokens(tok.get('prompt') or 0)} in / {_fmt_tokens(tok.get('output') or 0)} out · "
+        f"{_fmt_cost(totals.get('costUsd'))} · "
+        f"{totals.get('toolCalls', 0)} tools{err_s} · "
+        f"{_fmt_ms(totals.get('elapsedMs') or 0)}"
+    )
+    if not analysis.get("hasTimeline"):
+        lines.append("  (no event timeline — older session; rounds still listed)")
+    rounds = analysis.get("rounds") or []
+    if round_n is None:
+        if rounds:
+            lines.append("")
+        for i, round_row in enumerate(rounds, 1):
+            rtok = round_row.get("tokens") or {}
+            title = " ".join(str(round_row.get("title") or f"Round {i}").split())
+            if len(title) > 72:
+                title = title[:69] + "…"
+            mark = " [compact]" if round_row.get("compaction") else ""
+            lines.append(f"  {i:>3}.{mark} {title}")
+            lines.append(
+                f"       {_fmt_ms(round_row.get('durationMs') or 0)}  "
+                f"{_fmt_tokens(rtok.get('prompt') or 0)}/{_fmt_tokens(rtok.get('output') or 0)}  "
+                f"{_fmt_cost(round_row.get('costUsd'))}  "
+                f"{round_row.get('toolCalls') or 0} tools"
+            )
+        if rounds:
+            lines.append("")
+            lines.append("  /trace <n>  round detail · /export  copy jsonl")
+        return "\n".join(lines)
+
+    if round_n < 1 or round_n > len(rounds):
+        raise IndexError(f"round {round_n} is out of range (1–{len(rounds) or 0})")
+    round_row = rounds[round_n - 1]
+    rtok = round_row.get("tokens") or {}
+    title = " ".join(str(round_row.get("title") or f"Round {round_n}").split())
+    lines.append("")
+    lines.append(f"  Round {round_n}: {title}")
+    lines.append(
+        f"  {_fmt_ms(round_row.get('durationMs') or 0)}  "
+        f"llm {_fmt_ms(round_row.get('llmMs') or 0)}  "
+        f"{_fmt_tokens(rtok.get('prompt') or 0)} in / {_fmt_tokens(rtok.get('output') or 0)} out  "
+        f"{_fmt_cost(round_row.get('costUsd'))}  "
+        f"{round_row.get('toolCalls') or 0} tools"
+    )
+    phases = round_row.get("phases") or {}
+    phase_bits = [
+        f"{key} {_fmt_ms(int(ms))}"
+        for key, ms in phases.items()
+        if ms
+    ]
+    if phase_bits:
+        lines.append("  phases: " + " · ".join(phase_bits))
+    lines.append("")
+    for entry in round_row.get("entries") or []:
+        kind = entry.get("kind") or "entry"
+        summary = entry.get("summary") or ""
+        err_mark = " ERR" if entry.get("isError") else ""
+        lines.append(f"  [{kind}]{err_mark} {summary}")
+        detail = entry.get("detail") or ""
+        if detail and detail != summary:
+            for detail_line in detail.splitlines()[:40]:
+                lines.append(f"      {detail_line}")
+            extra = detail.count("\n") + 1 - 40
+            if extra > 0:
+                lines.append(f"      … [{extra} more lines]")
+    return "\n".join(lines)
